@@ -1,0 +1,6 @@
+*cache
+build
+sdkconfig*
+
+# for debugging componenet
+main
