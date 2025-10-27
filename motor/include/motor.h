@@ -9,6 +9,6 @@ typedef void *motor_handler;
 
 motor_handler init_motor(motor_config *);
 
-esp_err_t set_motor_speed(float);
+esp_err_t set_motor_speed(motor_handler, float);
 
 void destroy_motor(motor_handler *);
