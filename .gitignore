@@ -1,6 +1,7 @@
 *cache
 build
 sdkconfig*
+dependencies.lock
 
 # for debugging componenet
 main
