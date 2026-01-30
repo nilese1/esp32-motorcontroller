@@ -5,3 +5,4 @@ dependencies.lock
 
 # for debugging componenet
 main
+managed_components

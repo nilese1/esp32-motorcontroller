@@ -1,123 +1,73 @@
 #include "motor.h"
-#include <driver/gpio.h>
+#include "bdc_motor.h"
 #include "esp_err.h"
-#include "freertos/idf_additions.h"
-#include "freertos/projdefs.h"
-#include "hal/gpio_types.h"
-#include "portmacro.h"
+#include <esp_log.h>
+#include <esp_timer.h>
 #include "sdkconfig.h"
 #include <freertos/FreeRTOS.h>
 #include "freertos/timers.h"
 #include "soc/gpio_num.h"
 #include <assert.h>
-#include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
-#include <math.h>
+
+#define SERIAL_STUDIO_DEBUG           CONFIG_SERIAL_STUDIO_DEBUG
+
+#define BDC_MCPWM_TIMER_RESOLUTION_HZ 10000000 // 10MHz, 1 tick = 0.1us
+#define BDC_MCPWM_FREQ_HZ             25000    // 25KHz PWM
+#define BDC_MCPWM_DUTY_TICK_MAX       (BDC_MCPWM_TIMER_RESOLUTION_HZ / BDC_MCPWM_FREQ_HZ) // maximum value we can set for the duty cycle, in ticks
 
 typedef struct {
 	gpio_num_t pin;
+	bdc_motor_handle_t motor;
 	uint32_t motor_speed_hz;
-	SemaphoreHandle_t mutex;
-	TaskHandle_t* task;
-	uint32_t int_flag; // if truthy, motor will stop, may want to use event handlers l8r
-	clock_t start_time;
 } motor_dev;
 
-void motor_start(void* const motor_arg) {
-	motor_dev* motor = (motor_dev*) motor_arg;
-
-	clock_t time = clock();
-	clock_t prev_time = time;
-	motor->start_time = time;
-
-	clock_t clock_cycles_hi = 1;
-	clock_t clock_cycles_lo = 0;
-
-	float prev_speed = motor->motor_speed_hz;
-
-	while (!motor->int_flag) {
-		float motor_speed = motor->motor_speed_hz;
-
-		if (prev_speed != motor_speed) {
-			clock_cycles_hi = 0;
-			clock_cycles_lo = 1;
-
-			prev_speed = motor_speed;
-		}
-
-		time = clock();
-		clock_t dt = time - prev_time;
-		prev_time = time;
-
-		double total_seconds = (double)(time - motor->start_time) / 1000;
-		double cur_hz = ((double) clock_cycles_hi) / clock_cycles_lo;
-
-		if (cur_hz < motor_speed) {
-			clock_cycles_hi += dt;
-			int rv = gpio_set_level(motor->pin, 1);
-		} else {
-			clock_cycles_lo += dt;
-			int rv = gpio_set_level(motor->pin, 0);
-		}
-	}
-
-	double total_seconds = (double)(time - motor->start_time) / 1000;
-	double hertzage = ((double)clock_cycles_hi / 1000);
-
-	printf("Ran for a total of %f seconds and had a hertzage of %f\n", total_seconds, hertzage);
-
-	// make sure motor is off when thread finishes
-	gpio_set_level(motor->pin, 0);
-	printf("Ok I\'m done\n");
-	vTaskDelete(NULL);
-}
-
 motor_handler* init_motor(motor_config* config) {
+	ESP_LOGI(config->task_name, "Init Motor: %s", config->task_name);
 	motor_dev* motor = malloc(sizeof(motor_dev)); 
 	if (!motor) return NULL;
 
 	*motor = (motor_dev){
 		.pin = config->pin, // add validation for this later?
-		.motor_speed_hz = 0,
-		.int_flag = 0,
+		.motor_speed_hz = config->motor_speed_hz,
 	};
 
-	gpio_set_direction(config->pin, GPIO_MODE_OUTPUT);
+	bdc_motor_config_t motor_config = {
+		.pwm_freq_hz = motor->motor_speed_hz,
+		.pwma_gpio_num = motor->pin,
+		// bdc_pwm requires we define both of these but we'll only use a since we only need to turn one direction
+		.pwmb_gpio_num = 0ULL,
+	};
+	bdc_motor_mcpwm_config_t mcpwm_config = {
+		.group_id = 0,
+		.resolution_hz = BDC_MCPWM_TIMER_RESOLUTION_HZ,
+	};
+	ESP_ERROR_CHECK(bdc_motor_new_mcpwm_device(&motor_config, &mcpwm_config, &motor->motor));
 
-	motor->mutex = xSemaphoreCreateMutex();
-	set_motor_speed((motor_handler*) motor, config->motor_speed_hz);
-
-	xTaskCreate(motor_start, config->task_name, 2048, motor, 1, motor->task);
+	ESP_LOGI(config->task_name, "Enable motor");
+	ESP_ERROR_CHECK(bdc_motor_enable(motor->motor));
+	ESP_LOGI(config->task_name, "Forward motor");
+	ESP_ERROR_CHECK(bdc_motor_forward(motor->motor));
 
 	return (motor_handler*) motor;
 }
 
-esp_err_t set_motor_speed(motor_handler* motor, float speed) {
-	assert(speed >= 0.0);
+esp_err_t set_motor_speed(motor_handler* motor_arg, uint32_t new_speed) {
+	motor_dev* motor = (motor_dev*)motor_arg;
+	esp_err_t error = bdc_motor_set_speed(motor->motor, new_speed);
 
-	motor_dev* m_motor = (motor_dev*) motor;
-	SemaphoreHandle_t mutex = m_motor->mutex;
+	if (error == ESP_OK) {
+		motor->motor_speed_hz = new_speed;
+	}
 
-	xSemaphoreTake(mutex, 0);
-	m_motor->motor_speed_hz = speed;
-	xSemaphoreGive(mutex);
-
-	return ESP_OK;
+	return error;
 }
 
 void destroy_motor(motor_handler* motor) {
-	motor_dev* m_motor = (motor_dev*) motor;
-
-	xSemaphoreTake(m_motor->mutex, 0);
-	m_motor->int_flag = 1; // thread should stop after this (surely)
-	xSemaphoreGive(m_motor->mutex);
-
-	vTaskDelay(100 / portTICK_PERIOD_MS); // horrible ugly hack to prevent use after free
-	
+	motor_dev* m = (motor_dev*) motor;
+	bdc_motor_del(m->motor);
 	free(motor);
 }

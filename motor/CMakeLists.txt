@@ -1,3 +1,3 @@
 idf_component_register(SRCS "motor.c"
                     INCLUDE_DIRS "include"
-                    REQUIRES "esp_driver_gpio")
+                    REQUIRES "esp_timer")
